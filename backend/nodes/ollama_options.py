@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import time
+from typing import Any
 
 try:
     from comfy_api.v0_0_2 import io
@@ -10,6 +12,7 @@ except (
     from comfy_api.latest import io
 
 from ..core import build_ollama_options
+from .common import UNSET_INPUT, is_unresolved_linked_input, seed_fingerprint
 
 OptionsDictType = io.Custom("DICT")
 _MAX_INT = 2_147_483_647
@@ -151,6 +154,19 @@ class OllamaImageListOptionsNode(io.ComfyNode):
                 io.String.Output("options_json", display_name="options_json"),
             ],
         )
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        use_seed: Any = UNSET_INPUT,
+        seed: Any = UNSET_INPUT,
+        **_kwargs: Any,
+    ) -> int:
+        if is_unresolved_linked_input(use_seed):
+            return 0
+        if not bool(use_seed):
+            return time.monotonic_ns()
+        return seed_fingerprint(seed)
 
     @classmethod
     def execute(

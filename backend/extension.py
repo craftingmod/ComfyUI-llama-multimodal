@@ -12,7 +12,10 @@ from .llama_cpp.llama_cpp_runtime import (
     initialize_llama_cpp_runtime,
     register_runtime_routes,
 )
-from .llama_cpp.llama_cpp_session_cleanup import close_tracked_sessions
+from .llama_cpp.llama_cpp_session_cleanup import (
+    advance_prompt_epoch,
+    close_tracked_sessions,
+)
 from .nodes import (
     ClipImageListGenerateNode,
     JinjaChatTemplatePresetNode,
@@ -69,8 +72,12 @@ class LlamaCppSessionCleanupProvider(Caching.CacheProvider):
     def should_cache(self, _context, _value=None) -> bool:
         return False
 
+    def on_prompt_start(self, _prompt_id: str) -> None:
+        advance_prompt_epoch()
+
     def on_prompt_end(self, _prompt_id: str) -> None:
         close_tracked_sessions()
+        advance_prompt_epoch()
 
 
 class OllamaImageListExtension(ComfyExtension):

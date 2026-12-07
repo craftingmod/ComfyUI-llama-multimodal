@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import re
 import socket
@@ -14,7 +15,11 @@ from urllib.parse import SplitResult, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 from ..core import BackendError, InputNormalizationError, MediaBundle
-from ..llama_cpp.llama_cpp_session_cleanup import track_session, untrack_session
+from ..llama_cpp.llama_cpp_session_cleanup import (
+    current_prompt_epoch,
+    track_session,
+    untrack_session,
+)
 from .llama_cpp import (
     LlamaCppDecisionResult,
     LlamaCppResult,
@@ -23,6 +28,7 @@ from .llama_cpp import (
 )
 
 Transport = Callable[[str, str, bytes | None, float], tuple[int, bytes]]
+_logger = logging.getLogger(__name__)
 _BASE64_RUN = re.compile(
     r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{128,}={0,2}(?![A-Za-z0-9+/])"
 )
@@ -378,12 +384,27 @@ class LlamaCppServerSession:
         if not isinstance(model, str) or not model.strip():
             raise InputNormalizationError("model cannot be empty.")
 
+        self.url = url.strip()
+        self.model = model
+        self._api_key = api_key
+        self._transport = transport
+        self._verify_health()
+        self._closed = False
+        self._closed_epoch: int | None = None
+        self._active_epoch: int = current_prompt_epoch()
+        self._close_lock = Lock()
+        self._execution_count = 0
+        self._decision_token_ids: dict[str, int] = {}
+        self._decision_vocab_size: int | None = None
+        track_session(self)
+
+    def _verify_health(self) -> None:
         health_body = _request(
-            url=_endpoint_url(url, "/health"),
+            url=_endpoint_url(self.url, "/health"),
             method="GET",
             timeout_seconds=10.0,
-            api_key=api_key,
-            transport=transport,
+            api_key=self._api_key,
+            transport=self._transport,
         )
         try:
             health = json.loads(health_body.decode("utf-8"))
@@ -398,16 +419,29 @@ class LlamaCppServerSession:
                 f"received {_redact_text(str(status))!r}."
             )
 
-        self.url = url.strip()
-        self.model = model
-        self._api_key = api_key
-        self._transport = transport
-        self._closed = False
-        self._close_lock = Lock()
-        self._execution_count = 0
-        self._decision_token_ids: dict[str, int] = {}
-        self._decision_vocab_size: int | None = None
-        track_session(self)
+    def _ensure_open(self) -> None:
+        prompt_epoch = current_prompt_epoch()
+        if not self._closed:
+            if self._active_epoch != prompt_epoch:
+                self._verify_health()
+                self._active_epoch = prompt_epoch
+                self._decision_token_ids.clear()
+                self._decision_vocab_size = None
+                track_session(self)
+            return
+        if self._closed_epoch is not None and self._closed_epoch != prompt_epoch:
+            self._verify_health()
+            self._closed = False
+            self._closed_epoch = None
+            self._active_epoch = prompt_epoch
+            self._execution_count = 0
+            self._decision_token_ids.clear()
+            self._decision_vocab_size = None
+            track_session(self)
+            return
+        raise BackendError(
+            "The llama.cpp server session has already been unloaded."
+        )
 
     @property
     def closed(self) -> bool:
@@ -426,10 +460,7 @@ class LlamaCppServerSession:
         reuse_kv_cache: bool | None = None,
         media_before_prompt: bool = False,
     ) -> LlamaCppResult:
-        if self._closed:
-            raise BackendError(
-                "The llama.cpp server session has already been unloaded."
-            )
+        self._ensure_open()
         if not self.model.strip():
             raise InputNormalizationError("model cannot be empty.")
         if max_tokens <= 0:
@@ -561,10 +592,7 @@ class LlamaCppServerSession:
         reuse_kv_cache: bool | None = None,
         media_before_prompt: bool = False,
     ) -> LlamaCppDecisionResult:
-        if self._closed:
-            raise BackendError(
-                "The llama.cpp server session has already been unloaded."
-            )
+        self._ensure_open()
         media = media or MediaBundle()
         if reuse_kv_cache is not None and not isinstance(reuse_kv_cache, bool):
             raise InputNormalizationError("reuse_kv_cache must be a boolean.")
@@ -894,10 +922,7 @@ class LlamaCppServerSession:
         question: Mapping[str, Any],
         media: MediaBundle | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        if self._closed:
-            raise BackendError(
-                "The llama.cpp server session has already been unloaded."
-            )
+        self._ensure_open()
         if not isinstance(state, str):
             raise InputNormalizationError("state must be a string.")
         question = normalize_systemone_question(question)
@@ -1129,6 +1154,7 @@ class LlamaCppServerSession:
                 track_session(self)
                 raise
             self._closed = True
+            self._closed_epoch = current_prompt_epoch()
             untrack_session(self)
 
 
@@ -1143,6 +1169,17 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
         api_key: str | None = None,
         process: _ClosableProcess,
         cleanup: Callable[[], None] | None = None,
+        reopen: Callable[
+            [],
+            tuple[
+                str,
+                str,
+                str | None,
+                _ClosableProcess,
+                Callable[[], None] | None,
+            ],
+        ]
+        | None = None,
         transport: Transport | None = None,
     ) -> None:
         if not callable(getattr(process, "close", None)):
@@ -1150,7 +1187,71 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
         self._process = process
         self._process_closed = False
         self._cleanup = cleanup
+        self._reopen = reopen
         super().__init__(url=url, model=model, api_key=api_key, transport=transport)
+
+    def _ensure_open(self) -> None:
+        prompt_epoch = current_prompt_epoch()
+        is_alive = getattr(self._process, "is_alive", None)
+        process_dead = callable(is_alive) and not is_alive()
+        if not self._closed and not process_dead:
+            return
+        prior_epoch = self._closed_epoch if self._closed else self._active_epoch
+        if (
+            self._reopen is not None
+            and prior_epoch is not None
+            and prior_epoch != prompt_epoch
+        ):
+            with self._close_lock:
+                is_alive_locked = getattr(self._process, "is_alive", None)
+                process_dead_locked = callable(is_alive_locked) and not is_alive_locked()
+                if not self._closed and not process_dead_locked:
+                    return
+                if not self._process_closed:
+                    try:
+                        self._process.close()
+                    except Exception:
+                        pass
+                    self._process_closed = True
+                if self._cleanup is not None:
+                    try:
+                        self._cleanup()
+                    finally:
+                        self._cleanup = None
+                self._closed = True
+                self._closed_epoch = prior_epoch
+                _logger.debug(
+                    "[llama-cache] OwnedLlamaCppServerSession reopening server "
+                    "(prior_epoch=%s, current_epoch=%s)",
+                    prior_epoch,
+                    prompt_epoch,
+                )
+                url, model, api_key, process, cleanup = self._reopen()
+                if not callable(getattr(process, "close", None)):
+                    raise InputNormalizationError(
+                        "process must provide a close() method."
+                    )
+                self.url = url
+                self.model = model
+                self._api_key = api_key
+                self._process = process
+                self._process_closed = False
+                self._cleanup = cleanup
+                self._closed = False
+                self._closed_epoch = None
+                self._active_epoch = prompt_epoch
+                self._execution_count = 0
+                self._decision_token_ids.clear()
+                self._decision_vocab_size = None
+                track_session(self)
+                return
+        if not self._closed and process_dead:
+            raise BackendError(
+                "The workflow-owned llama.cpp server process exited unexpectedly."
+            )
+        raise BackendError(
+            "The llama.cpp server session has already been unloaded."
+        )
 
     def close(self) -> None:
         with self._close_lock:
@@ -1167,7 +1268,54 @@ class OwnedLlamaCppServerSession(LlamaCppServerSession):
                 track_session(self)
                 raise
             self._closed = True
+            self._closed_epoch = current_prompt_epoch()
             untrack_session(self)
+
+
+def probe_server_model_signature(
+    *,
+    url: str,
+    model: str,
+    api_key: str | None = None,
+    timeout_seconds: float = 2.0,
+    transport: Transport | None = None,
+) -> str:
+    if not isinstance(model, str) or not model.strip():
+        raise InputNormalizationError("model cannot be empty.")
+    response_body = _request(
+        url=_endpoint_url(url, "/v1/models"),
+        method="GET",
+        timeout_seconds=timeout_seconds,
+        api_key=api_key,
+        transport=transport,
+    )
+    try:
+        response = json.loads(response_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BackendError(
+            "llama.cpp server returned an invalid model-info response."
+        ) from exc
+    models = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(models, list) or not models:
+        raise BackendError(
+            "llama.cpp server model-info response did not contain a data array."
+        )
+    matching = [
+        item for item in models if isinstance(item, dict) and item.get("id") == model
+    ]
+    if len(matching) == 1:
+        entry = matching[0]
+    elif not matching and len(models) == 1 and isinstance(models[0], dict):
+        entry = models[0]
+    else:
+        raise BackendError(
+            "llama.cpp server model-info response did not identify the model unambiguously."
+        )
+    return json.dumps(
+        {"id": entry.get("id"), "meta": entry.get("meta")},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 __all__ = [
@@ -1175,4 +1323,5 @@ __all__ = [
     "OwnedLlamaCppServerSession",
     "list_server_models",
     "parse_models_response",
+    "probe_server_model_signature",
 ]

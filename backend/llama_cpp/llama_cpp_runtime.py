@@ -110,6 +110,9 @@ class OwnedLlamaServer:
     url: str
     _process: ScopedProcess
 
+    def is_alive(self) -> bool:
+        return self._process.poll() is None
+
     def close(self) -> None:
         self._process.close(graceful_timeout=_SUPERVISOR_SHUTDOWN_TIMEOUT_SECONDS)
 

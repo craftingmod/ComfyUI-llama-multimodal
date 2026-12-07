@@ -18,6 +18,12 @@ from ..core import (
     unwrap_required_scalar,
 )
 from ..llm_model_paths import get_llm_model_directories
+from .common import (
+    UNSET_INPUT,
+    fingerprint_digest,
+    path_stat_signature,
+    seed_fingerprint,
+)
 from .llama_cpp_diagnostics import LlamaCppMediaDiagnosticsType
 from .llama_cpp_ngram_speculative import LlamaCppNGramSpeculativeType
 from .llama_cpp_runtime import LlamaCppGemma4RuntimeType, normalize_gemma4_runtime
@@ -84,6 +90,52 @@ def _resolve_gguf_selection(selection: str, *, label: str, required: bool) -> st
         raise InputNormalizationError(
             f"Selected {label} was not found under ComfyUI/models/LLM: {selection}"
         ) from exc
+
+
+def _resolve_gguf_signature(selection: Any, *, label: str, required: bool) -> Any:
+    try:
+        resolved_selection = unwrap_optional_scalar(
+            label, selection, NO_MODEL_OPTION if required else NO_MMPROJ_OPTION
+        )
+        if resolved_selection is None:
+            return None
+        resolved_path = _resolve_gguf_selection(
+            str(resolved_selection), label=label, required=required
+        )
+    except (InputNormalizationError, TypeError, ValueError):
+        return (label, str(selection), "unresolved")
+    return path_stat_signature(resolved_path)
+
+
+def _gguf_inputs_fingerprint(
+    *,
+    model_path: Any = None,
+    mmproj_path: Any = None,
+    draft_model: Any = None,
+    speculative: Any = None,
+) -> str:
+    draft_selection = draft_model
+    if draft_selection is None and speculative is not None:
+        try:
+            speculative_value = unwrap_optional_scalar("speculative", speculative, None)
+        except InputNormalizationError:
+            speculative_value = None
+        if isinstance(speculative_value, dict):
+            if speculative_value.get("kind") == "native":
+                config = speculative_value.get("config")
+                if isinstance(config, dict):
+                    draft_selection = config.get("draft_model")
+            elif "draft_model" in speculative_value:
+                draft_selection = speculative_value.get("draft_model")
+    return fingerprint_digest(
+        (
+            _resolve_gguf_signature(model_path, label="model GGUF", required=True),
+            _resolve_gguf_signature(mmproj_path, label="mmproj GGUF", required=False),
+            _resolve_gguf_signature(
+                draft_selection, label="draft model GGUF", required=False
+            ),
+        )
+    )
 
 
 def _resolve_sampling_values(
@@ -154,6 +206,26 @@ class LlamaCppImageListGenerateNode(io.ComfyNode):
     @classmethod
     def _prepare_backend_execution(cls) -> dict[str, object]:
         return {}
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        model_path: Any = None,
+        mmproj_path: Any = None,
+        seed: Any = UNSET_INPUT,
+        draft_model: Any = None,
+        **_kwargs: Any,
+    ) -> str:
+        return fingerprint_digest(
+            (
+                seed_fingerprint(seed),
+                _gguf_inputs_fingerprint(
+                    model_path=model_path,
+                    mmproj_path=mmproj_path,
+                    draft_model=draft_model,
+                ),
+            )
+        )
 
     @classmethod
     def define_schema(cls) -> io.Schema:

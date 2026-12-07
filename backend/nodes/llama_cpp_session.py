@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import subprocess
 import tempfile
@@ -18,8 +19,10 @@ from ..backends.llama_cpp_server import (
     LlamaCppServerSession,
     OwnedLlamaCppServerSession,
     list_server_models,
+    probe_server_model_signature,
 )
 from ..core import (
+    BackendError,
     InputNormalizationError,
     normalize_media,
     unwrap_optional_scalar,
@@ -45,9 +48,16 @@ from .llama_cpp_compact import (
     normalize_compact_speculative,
     normalize_reasoning_config,
 )
+from .common import (
+    UNSET_INPUT,
+    fingerprint_digest,
+    path_stat_signature,
+    seed_fingerprint,
+)
 from .llama_cpp_diagnostics import LlamaCppMediaDiagnosticsType
 from .llama_cpp_generate import (
     NO_MMPROJ_OPTION,
+    _gguf_inputs_fingerprint,
     _gguf_options,
     _resolve_gguf_selection,
 )
@@ -57,6 +67,7 @@ from .llama_cpp_prefill import (
 )
 
 LlamaCppSessionType = io.Custom("OLLAMA_IMAGE_LIST_LLAMA_CPP_SESSION")
+_logger = logging.getLogger(__name__)
 
 
 def _session_generate_inputs() -> list[Any]:
@@ -439,8 +450,27 @@ class LlamaCppConnectSessionNode(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, **_kwargs: Any) -> int:
-        return time.monotonic_ns()
+    def fingerprint_inputs(
+        cls,
+        url: Any = "",
+        model: Any = "",
+        api_key: Any = "",
+        **_kwargs: Any,
+    ) -> str:
+        try:
+            resolved_url = str(unwrap_optional_scalar("url", url, ""))
+            resolved_model = str(unwrap_optional_scalar("model", model, ""))
+            resolved_api_key = str(unwrap_optional_scalar("api_key", api_key, ""))
+            model_signature = probe_server_model_signature(
+                url=resolved_url,
+                model=resolved_model,
+                api_key=resolved_api_key or None,
+            )
+            return fingerprint_digest(
+                (resolved_url, resolved_model, resolved_api_key, model_signature)
+            )
+        except (BackendError, InputNormalizationError, TypeError, ValueError):
+            return str(time.monotonic_ns())
 
     @classmethod
     def validate_inputs(cls, available_models: str) -> bool:
@@ -520,8 +550,18 @@ class LlamaCppCreateSessionNode(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, **_kwargs: Any) -> int:
-        return time.monotonic_ns()
+    def fingerprint_inputs(
+        cls,
+        model_path: Any = None,
+        mmproj_path: Any = None,
+        speculative: Any = None,
+        **_kwargs: Any,
+    ) -> str:
+        return _gguf_inputs_fingerprint(
+            model_path=model_path,
+            mmproj_path=mmproj_path,
+            speculative=speculative,
+        )
 
     @classmethod
     def execute(cls, **values: Any) -> io.NodeOutput:
@@ -536,6 +576,50 @@ class LlamaCppCreateSessionNode(io.ComfyNode):
         if custom_handler != "auto":
             configuration["handler"] = custom_handler
         return io.NodeOutput(LlamaCppSession(**configuration))
+
+
+def _launch_owned_runtime_server(
+    executable: str,
+    arguments: list[str],
+    *,
+    internal: bool,
+    custom_chat_template: str | None,
+    fallback_model: str,
+) -> tuple[str, str, str, Any, Any]:
+    api_key = secrets.token_urlsafe(32)
+    launch_arguments = list(arguments)
+    template_path: Path | None = None
+    if custom_chat_template:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".jinja",
+            delete=False,
+        ) as template_file:
+            template_file.write(custom_chat_template)
+            template_path = Path(template_file.name)
+        launch_arguments.extend(("--jinja", "--chat-template-file", str(template_path)))
+
+    def cleanup_template() -> None:
+        if template_path is not None:
+            template_path.unlink(missing_ok=True)
+
+    process = None
+    try:
+        process = start_owned_llama_server(
+            executable, launch_arguments, internal=internal, api_key=api_key
+        )
+        models = list_server_models(url=process.url, api_key=api_key)
+        if len(models) != 1:
+            raise RuntimeError(
+                "The workflow-owned llama.cpp server must report exactly one model."
+            )
+    except BaseException:
+        if process is not None:
+            process.close()
+        cleanup_template()
+        raise
+    return process.url, models[0] or fallback_model, api_key, process, cleanup_template
 
 
 class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
@@ -584,11 +668,34 @@ class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, **_kwargs: Any) -> int:
-        return time.monotonic_ns()
+    def fingerprint_inputs(
+        cls,
+        model_path: Any = None,
+        mmproj_path: Any = None,
+        speculative: Any = None,
+        **_kwargs: Any,
+    ) -> str:
+        executable, source = _resolve_llama_executable()
+        digest = fingerprint_digest(
+            (
+                _gguf_inputs_fingerprint(
+                    model_path=model_path,
+                    mmproj_path=mmproj_path,
+                    speculative=speculative,
+                ),
+                source,
+                path_stat_signature(executable),
+            )
+        )
+        _logger.debug(
+            "[llama-cache] CreateRuntimeSession.fingerprint_inputs -> %s",
+            digest[:12],
+        )
+        return digest
 
     @classmethod
     def execute(cls, **values: Any) -> io.NodeOutput:
+        _logger.debug("[llama-cache] CreateRuntimeSession.execute() starting server")
         executable, source = _resolve_llama_executable()
         if executable is None:
             raise RuntimeError(
@@ -603,50 +710,33 @@ class LlamaCppCreateRuntimeSessionNode(io.ComfyNode):
                 executable, internal=internal
             ),
         )
-        api_key = secrets.token_urlsafe(32)
-        template_path: Path | None = None
-        if custom_chat_template:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                suffix=".jinja",
-                delete=False,
-            ) as template_file:
-                template_file.write(custom_chat_template)
-                template_path = Path(template_file.name)
-            arguments.extend(("--jinja", "--chat-template-file", str(template_path)))
-
-        def cleanup_template() -> None:
-            if template_path is not None:
-                template_path.unlink(missing_ok=True)
-
-        process = None
-        try:
-            process = start_owned_llama_server(
-                executable, arguments, internal=internal, api_key=api_key
+        url, loaded_model, api_key, process, cleanup_template = (
+            _launch_owned_runtime_server(
+                executable,
+                arguments,
+                internal=internal,
+                custom_chat_template=custom_chat_template,
+                fallback_model=model,
             )
+        )
+        try:
             session = OwnedLlamaCppServerSession(
-                url=process.url,
-                model=model,
+                url=url,
+                model=loaded_model,
                 api_key=api_key,
                 process=process,
                 cleanup=cleanup_template,
+                reopen=lambda: _launch_owned_runtime_server(
+                    executable,
+                    arguments,
+                    internal=internal,
+                    custom_chat_template=custom_chat_template,
+                    fallback_model=model,
+                ),
             )
         except BaseException:
-            if process is not None:
-                process.close()
+            process.close()
             cleanup_template()
-            raise
-
-        try:
-            models = list_server_models(url=process.url, api_key=api_key)
-            if len(models) != 1:
-                raise RuntimeError(
-                    "The workflow-owned llama.cpp server must report exactly one model."
-                )
-            session.model = models[0]
-        except BaseException:
-            session.close()
             raise
         return io.NodeOutput(session)
 
@@ -669,6 +759,16 @@ class LlamaCppSessionGenerateNode(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, seed: Any = UNSET_INPUT, **_kwargs: Any) -> int:
+        result = seed_fingerprint(seed)
+        _logger.debug(
+            "[llama-cache] Generate.fingerprint_inputs(seed=%s) -> %s",
+            "<linked>" if seed is UNSET_INPUT else repr(seed),
+            result,
+        )
+        return result
+
+    @classmethod
     def execute(
         cls,
         session: Any,
@@ -684,6 +784,7 @@ class LlamaCppSessionGenerateNode(io.ComfyNode):
         session_unload: Any = False,
         model_profile: Any = None,
     ) -> io.NodeOutput:
+        _logger.debug("[llama-cache] Generate.execute() running")
         resolved_session = unwrap_required_scalar("session", session)
         if not isinstance(resolved_session, (LlamaCppSession, LlamaCppServerSession)):
             raise TypeError(
@@ -749,6 +850,16 @@ class LlamaCppSessionSequentialGenerateNode(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, seed: Any = UNSET_INPUT, **_kwargs: Any) -> int:
+        result = seed_fingerprint(seed)
+        _logger.debug(
+            "[llama-cache] Generate.fingerprint_inputs(seed=%s) -> %s",
+            "<linked>" if seed is UNSET_INPUT else repr(seed),
+            result,
+        )
+        return result
+
+    @classmethod
     def execute(
         cls,
         session: Any,
@@ -764,6 +875,7 @@ class LlamaCppSessionSequentialGenerateNode(io.ComfyNode):
         session_unload: Any = False,
         model_profile: Any = None,
     ) -> io.NodeOutput:
+        _logger.debug("[llama-cache] Generate.execute() running")
         resolved_session = unwrap_required_scalar("session", session)
         if not isinstance(resolved_session, (LlamaCppSession, LlamaCppServerSession)):
             raise TypeError(
@@ -833,6 +945,10 @@ class LlamaCppSessionPromptSequentialGenerateNode(io.ComfyNode):
             inputs=_session_prompt_generate_inputs(),
             outputs=_session_generate_outputs(is_output_list=True),
         )
+
+    @classmethod
+    def fingerprint_inputs(cls, seed: Any = UNSET_INPUT, **_kwargs: Any) -> int:
+        return seed_fingerprint(seed)
 
     @classmethod
     def execute(

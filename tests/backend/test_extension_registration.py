@@ -2944,3 +2944,440 @@ def test_v061_legacy_nodes_keep_contract_outputs_and_deprecation(monkeypatch):
         " to=self<|message|>Think<|eom|>"
         "<|start|>assistant to=user<|message|>Answer<|eot|>"
     ) == ("Answer", "Think", "", True)
+
+
+def test_node_caching_fingerprints_respect_seed_and_model_files(monkeypatch, tmp_path):
+    install_comfy_api_stub(monkeypatch)
+    for module_name in tuple(sys.modules):
+        if module_name == "backend.nodes" or module_name.startswith("backend.nodes."):
+            monkeypatch.delitem(sys.modules, module_name)
+
+    model_file = tmp_path / "model.gguf"
+    mmproj_file = tmp_path / "mmproj.gguf"
+    draft_file = tmp_path / "draft.gguf"
+    llama_bin = tmp_path / "llama"
+    model_file.write_bytes(b"GGUF-model-v1")
+    mmproj_file.write_bytes(b"GGUF-mmproj-v1")
+    draft_file.write_bytes(b"GGUF-draft-v1")
+    llama_bin.write_bytes(b"binary-v1")
+
+    folder_paths_stub = SimpleNamespace(
+        folder_names_and_paths={},
+        get_folder_paths=lambda _name: [str(tmp_path)],
+        get_filename_list=lambda _name: [model_file.name, mmproj_file.name, draft_file.name],
+        get_full_path_or_raise=lambda _name, name: str(tmp_path / name),
+    )
+    monkeypatch.setitem(sys.modules, "folder_paths", folder_paths_stub)
+
+    session_module = importlib.import_module("backend.nodes.llama_cpp_session")
+    decision_module = importlib.import_module("backend.nodes.llama_cpp_decision")
+    compact_module = importlib.import_module("backend.nodes.llama_cpp_compact")
+    generate_module = importlib.import_module("backend.nodes.llama_cpp_generate")
+    ollama_module = importlib.import_module("backend.nodes.ollama_generate")
+
+    monkeypatch.setattr(
+        session_module,
+        "_resolve_llama_executable",
+        lambda: (str(llama_bin), "internal"),
+    )
+
+    speculative_payload = [
+        {"kind": "native", "config": {"draft_model": draft_file.name}}
+    ]
+    native_fp_1 = session_module.LlamaCppCreateSessionNode.fingerprint_inputs(
+        model_path=[model_file.name],
+        mmproj_path=[mmproj_file.name],
+        speculative=speculative_payload,
+    )
+    native_fp_2 = session_module.LlamaCppCreateSessionNode.fingerprint_inputs(
+        model_path=[model_file.name],
+        mmproj_path=[mmproj_file.name],
+        speculative=speculative_payload,
+    )
+    assert native_fp_1 == native_fp_2
+
+    runtime_fp_1 = session_module.LlamaCppCreateRuntimeSessionNode.fingerprint_inputs(
+        model_path=[model_file.name],
+        mmproj_path=[mmproj_file.name],
+        speculative=speculative_payload,
+    )
+    runtime_fp_2 = session_module.LlamaCppCreateRuntimeSessionNode.fingerprint_inputs(
+        model_path=[model_file.name],
+        mmproj_path=[mmproj_file.name],
+        speculative=speculative_payload,
+    )
+    assert runtime_fp_1 == runtime_fp_2
+
+    model_file.write_bytes(b"GGUF-model-v2-longer")
+    assert (
+        session_module.LlamaCppCreateSessionNode.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+            speculative=speculative_payload,
+        )
+        != native_fp_1
+    )
+    assert (
+        session_module.LlamaCppCreateRuntimeSessionNode.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+            speculative=speculative_payload,
+        )
+        != runtime_fp_1
+    )
+
+    from backend.core import BackendError
+
+    monkeypatch.setattr(
+        session_module,
+        "probe_server_model_signature",
+        lambda *, url, model, api_key=None: '{"id":"qwen3","meta":{"n_vocab":151936}}',
+    )
+    connect_fp_1 = session_module.LlamaCppConnectSessionNode.fingerprint_inputs(
+        url=["http://127.0.0.1:9931"],
+        model=["qwen3"],
+        api_key=[""],
+    )
+    connect_fp_2 = session_module.LlamaCppConnectSessionNode.fingerprint_inputs(
+        url=["http://127.0.0.1:9931"],
+        model=["qwen3"],
+        api_key=[""],
+    )
+    assert connect_fp_1 == connect_fp_2
+
+    monkeypatch.setattr(
+        session_module,
+        "probe_server_model_signature",
+        lambda *, url, model, api_key=None: '{"id":"qwen3","meta":{"n_vocab":262144}}',
+    )
+    assert (
+        session_module.LlamaCppConnectSessionNode.fingerprint_inputs(
+            url=["http://127.0.0.1:9931"],
+            model=["qwen3"],
+            api_key=[""],
+        )
+        != connect_fp_1
+    )
+
+    def raise_offline(*, url, model, api_key=None):
+        del url, model, api_key
+        raise BackendError("server offline")
+
+    monkeypatch.setattr(
+        session_module,
+        "probe_server_model_signature",
+        raise_offline,
+    )
+    assert (
+        session_module.LlamaCppConnectSessionNode.fingerprint_inputs(
+            url=["http://127.0.0.1:9931"],
+            model=["qwen3"],
+            api_key=[""],
+        )
+        != session_module.LlamaCppConnectSessionNode.fingerprint_inputs(
+            url=["http://127.0.0.1:9931"],
+            model=["qwen3"],
+            api_key=[""],
+        )
+    )
+
+    for node_cls in (
+        session_module.LlamaCppSessionGenerateNode,
+        session_module.LlamaCppSessionSequentialGenerateNode,
+        session_module.LlamaCppSessionPromptSequentialGenerateNode,
+        decision_module.LlamaCppDecideSessionNode,
+        decision_module.LlamaCppDecideMediaSequentialNode,
+        decision_module.LlamaCppDecidePromptSequentialNode,
+    ):
+        assert node_cls.fingerprint_inputs() == node_cls.fingerprint_inputs()
+        assert node_cls.fingerprint_inputs(
+            seed=(None,)
+        ) == node_cls.fingerprint_inputs(seed=(None,))
+        assert node_cls.fingerprint_inputs(seed=[42]) == node_cls.fingerprint_inputs(
+            seed=[42]
+        )
+        assert node_cls.fingerprint_inputs(seed=[-1]) != node_cls.fingerprint_inputs(
+            seed=[-1]
+        )
+
+    for node_cls in (
+        compact_module.LlamaCppProfiledGenerateNode,
+        compact_module.LlamaCppSequentialGenerateNode,
+        generate_module.LlamaCppImageListGenerateNode,
+    ):
+        assert node_cls.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+        ) == node_cls.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+        )
+        assert node_cls.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+            seed=[0],
+        ) == node_cls.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+            seed=[0],
+        )
+        assert node_cls.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+            seed=[-1],
+        ) != node_cls.fingerprint_inputs(
+            model_path=[model_file.name],
+            mmproj_path=[mmproj_file.name],
+            seed=[-1],
+        )
+
+    ollama_options_module = importlib.import_module("backend.nodes.ollama_options")
+    ollama_options_cls = ollama_options_module.OllamaImageListOptionsNode
+    assert ollama_options_cls.fingerprint_inputs(
+        use_seed=True, seed=7
+    ) == ollama_options_cls.fingerprint_inputs(use_seed=True, seed=7)
+    assert ollama_options_cls.fingerprint_inputs(
+        use_seed=True, seed=(None,)
+    ) == ollama_options_cls.fingerprint_inputs(use_seed=True, seed=(None,))
+    assert ollama_options_cls.fingerprint_inputs(
+        use_seed=False, seed=7
+    ) != ollama_options_cls.fingerprint_inputs(use_seed=False, seed=7)
+
+    ollama_cls = ollama_module.OllamaImageListGenerateNode
+    assert ollama_cls.fingerprint_inputs() == ollama_cls.fingerprint_inputs()
+    assert ollama_cls.fingerprint_inputs(
+        options=(None,), options_json=[""]
+    ) == ollama_cls.fingerprint_inputs(options=(None,), options_json=[""])
+    assert ollama_cls.fingerprint_inputs(
+        options=[{"seed": 0}]
+    ) == ollama_cls.fingerprint_inputs(options=[{"seed": 0}])
+    assert ollama_cls.fingerprint_inputs(
+        options=None, options_json=['{"seed": 7}']
+    ) == ollama_cls.fingerprint_inputs(options=None, options_json=['{"seed": 7}'])
+    assert ollama_cls.fingerprint_inputs(
+        options=[{}], options_json=[""]
+    ) != ollama_cls.fingerprint_inputs(options=[{}], options_json=[""])
+    assert ollama_cls.fingerprint_inputs(
+        options=[{"seed": -1}]
+    ) != ollama_cls.fingerprint_inputs(options=[{"seed": -1}])
+
+
+def test_cached_sessions_reopen_across_prompt_epochs_only(monkeypatch):
+    install_comfy_api_stub(monkeypatch)
+    for module_name in tuple(sys.modules):
+        if (
+            module_name in {"backend.extension", "backend.routes"}
+            or module_name.startswith("backend.nodes")
+        ):
+            monkeypatch.delitem(sys.modules, module_name)
+
+    from backend.core import BackendError
+    from backend.llama_cpp import llama_cpp_session_cleanup as cleanup_module
+
+    extension_module = importlib.import_module("backend.extension")
+    session_module = importlib.import_module("backend.nodes.llama_cpp_session")
+    server_module = importlib.import_module("backend.backends.llama_cpp_server")
+
+    provider = extension_module.LlamaCppSessionCleanupProvider()
+    provider.on_prompt_start("prompt-1")
+
+    health_calls = 0
+
+    def fake_transport(url, _method, _body, _timeout):
+        nonlocal health_calls
+        if url.endswith("/health"):
+            health_calls += 1
+            return 200, b'{"status":"ok"}'
+        if url.endswith("/models/unload"):
+            return 200, b'{"success":true}'
+        if url.endswith("/v1/chat/completions"):
+            return 200, json.dumps(
+                {"choices": [{"message": {"content": "ok"}}], "timings": {}}
+            ).encode("utf-8")
+        raise AssertionError(f"Unexpected request URL: {url}")
+
+    monkeypatch.setattr(server_module, "_default_transport", fake_transport)
+
+    remote_session = server_module.LlamaCppServerSession(
+        url="http://127.0.0.1:8080",
+        model="model-a",
+        transport=fake_transport,
+    )
+    remote_session.close()
+    with pytest.raises(BackendError, match="already been unloaded"):
+        remote_session.generate(
+            system="",
+            prompt="hi",
+            media=MediaBundle(),
+            max_tokens=8,
+            seed=42,
+            stop="",
+        )
+
+    provider.on_prompt_start("prompt-2")
+    result = remote_session.generate(
+        system="",
+        prompt="hi",
+        media=MediaBundle(),
+        max_tokens=8,
+        seed=42,
+        stop="",
+    )
+    assert result.response == "ok"
+    assert health_calls == 2
+
+    provider.on_prompt_end("prompt-2")
+    assert remote_session.closed is True
+
+    # Even if on_prompt_start is omitted, on_prompt_end advances the epoch.
+    result_after_end = remote_session.generate(
+        system="",
+        prompt="hi again",
+        media=MediaBundle(),
+        max_tokens=8,
+        seed=42,
+        stop="",
+    )
+    assert result_after_end.response == "ok"
+    assert health_calls == 3
+
+    from backend.backends import llama_cpp as native_module
+
+    class FakeNativeLlama:
+        instances = []
+
+        def __init__(self, **_kwargs):
+            self.closed = False
+            FakeNativeLlama.instances.append(self)
+
+        def reset(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+        def create_chat_completion(self, **_kwargs):
+            return {"choices": [{"message": {"content": "native ok"}}]}
+
+    native_bindings = native_module.LlamaCppBindings(llama_class=FakeNativeLlama)
+    native_session = native_module.LlamaCppSession(
+        model_path="model.gguf",
+        handler="auto",
+        bindings=native_bindings,
+    )
+    provider.on_prompt_start("prompt-native-1")
+    assert (
+        native_session.generate(
+            system="",
+            prompt="hi",
+            media=MediaBundle(),
+            max_tokens=8,
+            seed=42,
+            stop="",
+        ).response
+        == "native ok"
+    )
+    native_session.close()
+    assert FakeNativeLlama.instances[0].closed is True
+    with pytest.raises(BackendError, match="already been unloaded"):
+        native_session.generate(
+            system="",
+            prompt="hi",
+            media=MediaBundle(),
+            max_tokens=8,
+            seed=42,
+            stop="",
+        )
+    provider.on_prompt_end("prompt-native-1")
+    assert (
+        native_session.generate(
+            system="",
+            prompt="hi again",
+            media=MediaBundle(),
+            max_tokens=8,
+            seed=42,
+            stop="",
+        ).response
+        == "native ok"
+    )
+    assert len(FakeNativeLlama.instances) == 2
+
+    monkeypatch.setattr(
+        session_module,
+        "_resolve_llama_executable",
+        lambda: ("llama.exe", "path"),
+    )
+    monkeypatch.setattr(
+        session_module,
+        "_supports_reasoning_preserve",
+        lambda _executable, *, internal: True,
+    )
+    monkeypatch.setattr(
+        session_module,
+        "_resolve_gguf_selection",
+        lambda selection, **_kwargs: "" if selection == "[none]" else str(selection),
+    )
+    monkeypatch.setattr(
+        session_module,
+        "_resolve_file",
+        lambda value, **_kwargs: value or None,
+    )
+
+    starts = []
+
+    class Process:
+        def __init__(self, index):
+            self.url = f"http://127.0.0.1:{45700 + index}"
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def fake_start(_executable, _arguments, *, internal, api_key=None):
+        del internal, api_key
+        proc = Process(len(starts))
+        starts.append(proc)
+        return proc
+
+    monkeypatch.setattr(session_module, "start_owned_llama_server", fake_start)
+    monkeypatch.setattr(
+        session_module,
+        "list_server_models",
+        lambda *, url, api_key=None: ["owned-model"],
+    )
+
+    provider.on_prompt_start("prompt-3")
+    owned_session = session_module.LlamaCppCreateRuntimeSessionNode.execute(
+        model_path=["model.gguf"],
+        mmproj_path=["[none]"],
+        n_ctx=[4096],
+        verbose=[False],
+    )[0]
+    assert len(starts) == 1
+    provider.on_prompt_end("prompt-3")
+    assert starts[0].closed is True
+
+    # Same epoch after close stays rejected until a new prompt starts.
+    with pytest.raises(BackendError, match="already been unloaded"):
+        owned_session.generate(
+            system="",
+            prompt="hi",
+            media=MediaBundle(),
+            max_tokens=8,
+            seed=42,
+            stop="",
+        )
+
+    provider.on_prompt_start("prompt-4")
+    owned_result = owned_session.generate(
+        system="",
+        prompt="hi",
+        media=MediaBundle(),
+        max_tokens=8,
+        seed=42,
+        stop="",
+    )
+    assert owned_result.response == "ok"
+    assert len(starts) == 2
+    cleanup_module.close_tracked_sessions()
+    assert starts[1].closed is True

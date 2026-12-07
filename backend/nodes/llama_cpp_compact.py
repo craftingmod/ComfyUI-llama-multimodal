@@ -28,13 +28,16 @@ from ..core import (
     unwrap_optional_scalar,
     unwrap_required_scalar,
 )
+from .common import UNSET_INPUT, fingerprint_digest, seed_fingerprint
 from .llama_cpp_diagnostics import LlamaCppMediaDiagnosticsType
 from .llama_cpp_generate import (
     NO_DRAFT_OPTION,
     NO_MMPROJ_OPTION,
     NO_MODEL_OPTION,
+    _gguf_inputs_fingerprint,
     _gguf_options,
     _resolve_gguf_selection,
+    _resolve_gguf_signature,
 )
 from .llama_cpp_ngram_speculative import normalize_ngram_speculative
 from .llama_cpp_prefill import (
@@ -997,6 +1000,16 @@ class LlamaCppNativeSpeculativeConfigNode(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(
+        cls, draft_model: Any = None, **_kwargs: Any
+    ) -> str:
+        return fingerprint_digest(
+            _resolve_gguf_signature(
+                draft_model, label="draft model GGUF", required=False
+            )
+        )
+
+    @classmethod
     def execute(
         cls,
         preset: str,
@@ -1607,6 +1620,26 @@ def _compact_profiled_generate_inputs(
 class _LlamaCppGenerateNodeBase(io.ComfyNode):
     outputs_as_lists = False
     sequential = False
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        model_path: Any = None,
+        mmproj_path: Any = None,
+        seed: Any = UNSET_INPUT,
+        speculative: Any = None,
+        **_kwargs: Any,
+    ) -> str:
+        return fingerprint_digest(
+            (
+                seed_fingerprint(seed),
+                _gguf_inputs_fingerprint(
+                    model_path=model_path,
+                    mmproj_path=mmproj_path,
+                    speculative=speculative,
+                ),
+            )
+        )
 
     @classmethod
     def execute(
