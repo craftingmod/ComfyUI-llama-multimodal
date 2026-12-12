@@ -13,6 +13,19 @@ class _ClosableSession(Protocol):
 _logger = logging.getLogger(__name__)
 _sessions: set[_ClosableSession] = set()
 _sessions_lock = RLock()
+_prompt_epoch = 0
+
+
+def current_prompt_epoch() -> int:
+    with _sessions_lock:
+        return _prompt_epoch
+
+
+def advance_prompt_epoch() -> int:
+    global _prompt_epoch
+    with _sessions_lock:
+        _prompt_epoch += 1
+        return _prompt_epoch
 
 
 def track_session(session: _ClosableSession) -> None:
@@ -40,7 +53,9 @@ atexit.register(close_tracked_sessions)
 
 
 __all__ = [
+    "advance_prompt_epoch",
     "close_tracked_sessions",
+    "current_prompt_epoch",
     "track_session",
     "untrack_session",
 ]

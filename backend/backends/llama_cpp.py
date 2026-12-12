@@ -13,7 +13,11 @@ from threading import RLock
 from typing import Any
 
 from ..core import BackendError, InputNormalizationError, MediaBundle
-from ..llama_cpp.llama_cpp_session_cleanup import track_session, untrack_session
+from ..llama_cpp.llama_cpp_session_cleanup import (
+    current_prompt_epoch,
+    track_session,
+    untrack_session,
+)
 
 HANDLER_NAMES = (
     "auto",
@@ -294,6 +298,7 @@ class LlamaCppSession:
             chat_formatter_to_handler=native.chat_formatter_to_handler,
         )
         self._closed = False
+        self._closed_epoch: int | None = None
         self._execution_count = 0
         track_session(self)
 
@@ -301,9 +306,23 @@ class LlamaCppSession:
     def closed(self) -> bool:
         return self._closed
 
+    def _ensure_open(self) -> None:
+        if not self._closed:
+            return
+        if (
+            self._closed_epoch is not None
+            and self._closed_epoch != current_prompt_epoch()
+        ):
+            self._closed = False
+            self._closed_epoch = None
+            self._execution_count = 0
+            self._native_session.reset_count = 0
+            track_session(self)
+            return
+        raise BackendError("The Llama.cpp session has already been unloaded.")
+
     def generate(self, **request: Any) -> LlamaCppResult:
-        if self._closed:
-            raise BackendError("The Llama.cpp session has already been unloaded.")
+        self._ensure_open()
         reuse_kv_cache = request.pop("reuse_kv_cache", False)
         media_before_prompt = request.pop("media_before_prompt", False)
         if not isinstance(reuse_kv_cache, bool):
@@ -357,8 +376,7 @@ class LlamaCppSession:
         reuse_kv_cache: bool = False,
         media_before_prompt: bool = False,
     ) -> LlamaCppDecisionResult:
-        if self._closed:
-            raise BackendError("The Llama.cpp session has already been unloaded.")
+        self._ensure_open()
         if not isinstance(reuse_kv_cache, bool):
             raise InputNormalizationError("reuse_kv_cache must be a boolean.")
         if not isinstance(media_before_prompt, bool):
@@ -668,6 +686,7 @@ class LlamaCppSession:
             with _NATIVE_EXECUTION_LOCK:
                 self._native_session.close()
                 self._closed = True
+                self._closed_epoch = current_prompt_epoch()
         finally:
             untrack_session(self)
 

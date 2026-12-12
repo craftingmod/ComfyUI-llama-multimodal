@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 try:
@@ -11,7 +12,14 @@ except (
     from comfy_api.latest import io
 
 from ..backends.ollama import chat
-from ..core import normalize_images, unwrap_optional_scalar, unwrap_required_scalar
+from ..core import (
+    InputNormalizationError,
+    normalize_images,
+    resolve_ollama_options,
+    unwrap_optional_scalar,
+    unwrap_required_scalar,
+)
+from .common import UNSET_INPUT, is_unresolved_linked_input, seed_fingerprint
 from .ollama_options import OptionsDictType
 
 
@@ -145,6 +153,33 @@ class OllamaImageListGenerateNode(io.ComfyNode):
                 ),
             ],
         )
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        options: Any = UNSET_INPUT,
+        options_json: Any = "",
+        **_kwargs: Any,
+    ) -> int:
+        try:
+            resolved_options_json = str(
+                unwrap_optional_scalar("options_json", options_json, "")
+            )
+            if is_unresolved_linked_input(options):
+                if not resolved_options_json.strip():
+                    return 0
+                resolved_options = resolve_ollama_options(None, resolved_options_json)
+            else:
+                resolved_options = resolve_ollama_options(
+                    unwrap_optional_scalar("options", options, None),
+                    resolved_options_json,
+                )
+        except (InputNormalizationError, TypeError, ValueError):
+            return time.monotonic_ns()
+        seed_value = resolved_options.get("seed")
+        if seed_value is None:
+            return time.monotonic_ns()
+        return seed_fingerprint(seed_value)
 
     @classmethod
     def execute(

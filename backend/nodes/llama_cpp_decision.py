@@ -22,6 +22,7 @@ from ..core import (
     unwrap_optional_scalar,
     unwrap_required_scalar,
 )
+from .common import UNSET_INPUT, seed_fingerprint
 from .llama_cpp_compact import (
     BASE_CATEGORY,
     LlamaCppModelProfileType,
@@ -628,6 +629,10 @@ class LlamaCppDecideSessionNode(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, seed: Any = UNSET_INPUT, **_kwargs: Any) -> int:
+        return seed_fingerprint(seed)
+
+    @classmethod
     def execute(
         cls,
         session: Any,
@@ -968,6 +973,10 @@ class LlamaCppDecideMediaSequentialNode(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, seed: Any = UNSET_INPUT, **_kwargs: Any) -> int:
+        return seed_fingerprint(seed)
+
+    @classmethod
     def execute(
         cls,
         session: Any,
@@ -1040,6 +1049,10 @@ class LlamaCppDecidePromptSequentialNode(io.ComfyNode):
             inputs=_decision_inputs(include_reuse_kv_cache=True),
             outputs=_decision_outputs(is_output_list=True),
         )
+
+    @classmethod
+    def fingerprint_inputs(cls, seed: Any = UNSET_INPUT, **_kwargs: Any) -> int:
+        return seed_fingerprint(seed)
 
     @classmethod
     def execute(
